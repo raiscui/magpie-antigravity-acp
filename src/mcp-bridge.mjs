@@ -359,6 +359,7 @@ export async function createMcpToolServer({
   tools = [],
   shortToOriginal = new Map(),
   onToolCall,
+  onToolCallDisconnect,
   parkTimeoutMs = DEFAULT_PARK_TIMEOUT_MS,
 } = {}) {
   const token = randomBytes(32).toString("hex")
@@ -490,22 +491,23 @@ export async function createMcpToolServer({
                 : null
             timer?.unref?.()
 
-            const onReqClose = () => {
+            const onResClose = () => {
               if (!res.writableEnded && parked.has(callId)) {
                 parked.delete(callId)
                 clearTimeout(timer)
                 reject(new Error(`MCP HTTP client disconnected during ${originalName}`))
+                onToolCallDisconnect?.(callId)
               }
             }
-            req.on("close", onReqClose)
+            res.on("close", onResClose)
 
             parked.set(callId, {
               resolve: (val) => {
-                req.off("close", onReqClose)
+                res.off("close", onResClose)
                 resolve(val)
               },
               reject: (err) => {
-                req.off("close", onReqClose)
+                res.off("close", onResClose)
                 reject(err)
               },
               timer,
@@ -522,7 +524,7 @@ export async function createMcpToolServer({
             } catch (err) {
               parked.delete(callId)
               clearTimeout(timer)
-              req.off("close", onReqClose)
+              res.off("close", onResClose)
               reject(err)
             }
           })

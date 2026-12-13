@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import http from "node:http"
 import test from "node:test"
 import { createMcpToolServer, MCP_SERVER_NAME, normalizeOpenAiTools } from "../src/mcp-bridge.mjs"
 
@@ -113,6 +114,60 @@ test("createMcpToolServer enforces bearer auth, serves tools/list, and parks/res
     const callRes = await callPromise
     const callJson = await callRes.json()
     assert.equal(callJson.result.content[0].text, '{"tempC":22}')
+  } finally {
+    await mcp.close()
+  }
+})
+
+test("createMcpToolServer fires onToolCallDisconnect when client aborts parked tools/call", async () => {
+  const disconnected = []
+  const { tools, shortToOriginal } = normalizeOpenAiTools([
+    {
+      type: "function",
+      function: {
+        name: "slow_tool",
+        description: "Slow tool",
+        parameters: { type: "object", properties: {} },
+      },
+    },
+  ])
+
+  let parkedCallId
+  const mcp = await createMcpToolServer({
+    tools,
+    shortToOriginal,
+    onToolCall: (call) => {
+      parkedCallId = call.callId
+    },
+    onToolCallDisconnect: (callId) => {
+      disconnected.push(callId)
+    },
+  })
+
+  try {
+    const req = http.request(mcp.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${mcp.token}`,
+      },
+    })
+    req.on("error", () => {})
+    req.end(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "slow_tool", arguments: {} },
+      }),
+    )
+
+    await new Promise((r) => setTimeout(r, 40))
+    assert.ok(parkedCallId)
+    req.destroy()
+    await new Promise((r) => setTimeout(r, 40))
+    assert.deepEqual(disconnected, [parkedCallId])
+    assert.deepEqual(mcp.pendingCallIds(), [])
   } finally {
     await mcp.close()
   }

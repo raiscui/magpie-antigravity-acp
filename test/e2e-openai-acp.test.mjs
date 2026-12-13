@@ -21,6 +21,12 @@ if (args.includes('--version')) {
   process.exit(0);
 }
 if (args[0] === 'usage') {
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--json') continue;
+    if (args[i] === '--output-format' && args[i + 1]) { i++; continue; }
+    process.stderr.write('Usage: agy usage [flags]\\n');
+    process.exit(2);
+  }
   process.stdout.write(JSON.stringify({
     status: 'SUCCESS',
     command: {
@@ -294,6 +300,10 @@ rl.on('line', async (line) => {
       return;
     }
 
+    if (textBlock.includes('TRIGGER_SLOW_REPLY')) {
+      await new Promise((r) => setTimeout(r, 120));
+    }
+
     send({
       jsonrpc: '2.0',
       method: 'session/update',
@@ -516,6 +526,76 @@ test("E2E OpenAI <-> ACP bridge: streaming, efforts, multimodal, tool parking, s
   }
 })
 
+test("SSE keepalive opens stream during slow compaction & parked timeout evicts agy cleanly", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-keepalive-"))
+  const origState = process.env.AGY_ACP_STATE_DIR
+  process.env.AGY_ACP_STATE_DIR = tmp
+  const fakeAgy = createFakeAgyScript(tmp)
+
+  const { accountDir } = createAccountDir({ env: { AGY_ACP_STATE_DIR: tmp } })
+  fs.writeFileSync(path.join(appDataDirOf(accountDir), "oauth_creds.json"), '{"ok":true}', { mode: 0o600 })
+  writeCachedModels(accountDir, {
+    updatedAt: Date.now(),
+    models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["high"], defaultEffort: "high" }],
+  })
+
+  const bridge = createOpenAiBridge({
+    agyPath: fakeAgy,
+    env: { ...process.env, AGY_ACP_STATE_DIR: tmp },
+    parkTimeoutMs: 120,
+    streamStartKeepaliveMs: 30,
+    keepaliveIntervalMs: 30,
+  })
+
+  try {
+    // 1. Slow silent turn emits : keepalive before first chunk
+    const slowRes = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: true,
+        messages: [{ role: "user", content: "TRIGGER_SLOW_REPLY" }],
+      }),
+    })
+    assert.equal(slowRes.status, 200)
+    const slowText = await slowRes.text()
+    assert.ok(slowText.includes(": keepalive"))
+    assert.ok(slowText.includes("data: [DONE]"))
+
+    // 2. Parked tool call expires and cleans up agy without re-invoking
+    const toolsDef = [
+      {
+        type: "function",
+        function: {
+          name: "get_weather",
+          description: "Weather lookup",
+          parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+        },
+      },
+    ]
+    const parkRes = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        messages: [{ role: "user", content: "TRIGGER_TOOL_CALL park timeout" }],
+        tools: toolsDef,
+      }),
+    })
+    assert.equal(parkRes.status, 200)
+    const parkJson = await parkRes.json()
+    assert.equal(parkJson.choices[0].finish_reason, "tool_calls")
+    assert.equal(bridge._parkedCount(), 1)
+
+    await new Promise((r) => setTimeout(r, 220))
+    assert.equal(bridge._parkedCount(), 0)
+  } finally {
+    await bridge.closeAll()
+    if (origState === undefined) delete process.env.AGY_ACP_STATE_DIR
+    else process.env.AGY_ACP_STATE_DIR = origState
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test("Magpie plugin contract: AgyAcpPlugin exports config, auth, usage, loader, and provider.models", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-contract-"))
   const origState = process.env.AGY_ACP_STATE_DIR
@@ -551,6 +631,7 @@ test("Magpie plugin contract: AgyAcpPlugin exports config, auth, usage, loader, 
     const usage = await hooks.auth.usage(() => authObj)
     assert.ok(Array.isArray(usage.windows))
     assert.equal(usage.signIn, "kept")
+    assert.equal(usage.plan, "Google AI Pro")
     assert.equal(usage.windows.find((w) => w.aside).used, 20)
 
     const loaded = await hooks.auth.loader(() => authObj)

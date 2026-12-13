@@ -19,7 +19,9 @@ import {
 } from "./seed.mjs"
 
 const DEFAULT_TURN_TIMEOUT_MS = 15 * 60 * 1000
-const DEFAULT_PARK_TIMEOUT_MS = 60 * 60 * 1000
+const DEFAULT_PARK_TIMEOUT_MS = 165_000
+const DEFAULT_KEEPALIVE_INTERVAL_MS = 15_000
+const DEFAULT_STREAM_START_KEEPALIVE_MS = 25_000
 const DEFAULT_MAX_PARKED = 32
 const MAX_SESSIONS_PER_ACCOUNT = 32
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000
@@ -485,6 +487,9 @@ export function createOpenAiBridge(options = {}) {
     return null
   }
 
+  const keepaliveIntervalMs = options.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_INTERVAL_MS
+  const streamStartKeepaliveMs = options.streamStartKeepaliveMs ?? DEFAULT_STREAM_START_KEEPALIVE_MS
+
   function createTurnResponder({ stream, model, includeUsage, signal }) {
     const id = `chatcmpl-${randomUUID().replace(/-/g, "").slice(0, 24)}`
     const created = Math.floor(Date.now() / 1000)
@@ -496,6 +501,8 @@ export function createOpenAiBridge(options = {}) {
     let accReasoning = ""
     let latestUsage
     let controller = null
+    let keepaliveTimer = null
+    let startKeepaliveTimer = null
     let resolveResponse
     let resolveTurnDone
     let endedCleanly = false
@@ -508,6 +515,17 @@ export function createOpenAiBridge(options = {}) {
       resolveTurnDone = res
     })
 
+    const stopKeepalive = () => {
+      if (startKeepaliveTimer) {
+        clearTimeout(startKeepaliveTimer)
+        startKeepaliveTimer = null
+      }
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer)
+        keepaliveTimer = null
+      }
+    }
+
     const sendRaw = (str) => {
       if (!stream || finished || !controller) return
       try {
@@ -518,6 +536,10 @@ export function createOpenAiBridge(options = {}) {
     const startStreamIfNeeded = () => {
       if (!stream || started) return
       started = true
+      if (startKeepaliveTimer) {
+        clearTimeout(startKeepaliveTimer)
+        startKeepaliveTimer = null
+      }
       const readable = new ReadableStream({
         start(c) {
           controller = c
@@ -525,9 +547,16 @@ export function createOpenAiBridge(options = {}) {
         },
         cancel() {
           finished = true
+          stopKeepalive()
           resolveTurnDone("cancelled")
         },
       })
+      if (keepaliveIntervalMs > 0 && !keepaliveTimer) {
+        keepaliveTimer = setInterval(() => {
+          sendRaw(": keepalive\n\n")
+        }, keepaliveIntervalMs)
+        keepaliveTimer.unref?.()
+      }
       resolveResponse(
         new Response(readable, {
           status: 200,
@@ -538,6 +567,18 @@ export function createOpenAiBridge(options = {}) {
           },
         }),
       )
+    }
+
+    function armKeepalive() {
+      if (!stream || finished || started || streamStartKeepaliveMs <= 0 || startKeepaliveTimer) return
+      startKeepaliveTimer = setTimeout(() => {
+        startKeepaliveTimer = null
+        if (!finished && !started) {
+          startStreamIfNeeded()
+          sendRaw(": keepalive\n\n")
+        }
+      }, streamStartKeepaliveMs)
+      startKeepaliveTimer.unref?.()
     }
 
     const flushWarning = () => {
@@ -593,6 +634,7 @@ export function createOpenAiBridge(options = {}) {
 
     function finishToolCalls(calls) {
       if (finished) return
+      stopKeepalive()
       flushWarning()
       signal?.removeEventListener?.("abort", onAbort)
 
@@ -691,6 +733,7 @@ export function createOpenAiBridge(options = {}) {
         }
       }
 
+      stopKeepalive()
       signal?.removeEventListener?.("abort", onAbort)
 
       const finishReason = stopReason === "max_tokens" ? "length" : "stop"
@@ -735,6 +778,7 @@ export function createOpenAiBridge(options = {}) {
 
     function fail(err) {
       if (finished) return
+      stopKeepalive()
       signal?.removeEventListener?.("abort", onAbort)
       const bridgeErr = err instanceof BridgeError ? err : new BridgeError(err?.message || String(err), { status: 502 })
       if (!started) {
@@ -767,6 +811,7 @@ export function createOpenAiBridge(options = {}) {
       pushThought,
       pushText,
       setUsage,
+      armKeepalive,
       finishToolCalls,
       finishEndTurn,
       fail,
@@ -821,6 +866,11 @@ export function createOpenAiBridge(options = {}) {
     if (parkedMatch) {
       const { parkId, parked, toolAnswers, trailingUserMsgs, assistantIdx } = parkedMatch
       parkedTurns.delete(parkId)
+      if (parked.parkTimer) {
+        clearTimeout(parked.parkTimer)
+        parked.parkTimer = null
+      }
+      parked.parkId = null
 
       const responder = createTurnResponder({
         stream,
@@ -828,6 +878,7 @@ export function createOpenAiBridge(options = {}) {
         includeUsage,
         signal,
       })
+      responder.armKeepalive()
       parked.activeResponder = responder
       parked.lastActiveAt = Date.now()
       parked.prefixHashes = msgs.slice(0, assistantIdx + 1).map((m) => ({
@@ -946,6 +997,14 @@ export function createOpenAiBridge(options = {}) {
       let turnState = null
 
       const fullCleanup = async () => {
+        if (turnState?.parkTimer) {
+          clearTimeout(turnState.parkTimer)
+          turnState.parkTimer = null
+        }
+        if (turnState?.parkId) {
+          parkedTurns.delete(turnState.parkId)
+          turnState.parkId = null
+        }
         try { acp?.close() } catch {}
         try { await mcp?.close() } catch {}
         try { fs.rmSync(logDir, { recursive: true, force: true }) } catch {}
@@ -964,6 +1023,11 @@ export function createOpenAiBridge(options = {}) {
         const flushToolBatch = () => {
           batchTimer = null
           if (!turnState || batchCalls.length === 0) return
+          if (turnState.activeResponder.isFinished()) {
+            batchCalls.length = 0
+            fullCleanup().catch(() => {})
+            return
+          }
           const calls = batchCalls.splice(0, batchCalls.length)
           for (const c of calls) {
             turnState.pendingCalls.set(c.callId, c)
@@ -977,6 +1041,14 @@ export function createOpenAiBridge(options = {}) {
           }
           const parkId = randomUUID()
           parked = true
+          turnState.parkId = parkId
+          turnState.parkTimer = setTimeout(() => {
+            if (parkedTurns.delete(parkId)) {
+              turnState.parkId = null
+              turnState.cleanup().catch(() => {})
+            }
+          }, parkTimeoutMs)
+          turnState.parkTimer.unref?.()
           parkedTurns.set(parkId, turnState)
           turnState.activeResponder.finishToolCalls(calls)
         }
@@ -989,6 +1061,10 @@ export function createOpenAiBridge(options = {}) {
             parkTimeoutMs,
             onToolCall: (call) => {
               if (!turnState) return
+              if (turnState.activeResponder.isFinished()) {
+                fullCleanup().catch(() => {})
+                return
+              }
               batchCalls.push(call)
               if (body.parallel_tool_calls === false) {
                 if (batchTimer) {
@@ -999,6 +1075,11 @@ export function createOpenAiBridge(options = {}) {
               } else if (!batchTimer) {
                 batchTimer = setTimeout(flushToolBatch, TOOL_BATCH_WINDOW_MS)
                 batchTimer.unref?.()
+              }
+            },
+            onToolCallDisconnect: () => {
+              if (turnState?.parkId && parkedTurns.has(turnState.parkId)) {
+                fullCleanup().catch(() => {})
               }
             },
           })
@@ -1178,6 +1259,7 @@ export function createOpenAiBridge(options = {}) {
           cleanup: fullCleanup,
         }
 
+        turnState.activeResponder.armKeepalive()
         const promptResult = await acp.call(
           "session/prompt",
           { sessionId, prompt: promptBlocks },

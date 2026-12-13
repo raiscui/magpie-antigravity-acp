@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { accountEnv, appDataDirOf, geminiDirOf, hasIsolatedStoreFile } from "./accounts.mjs"
+import { accountEnv, hasIsolatedStoreFile } from "./accounts.mjs"
 import { VERIFY_ADVICE, validationUrlFromText } from "./errors.mjs"
 import { foldModels, isOrchestrator, readCachedModels } from "./models.mjs"
 import { killTree, SESSION_SETTINGS, spawnAgy, USAGE_SUBCOMMAND_MIN_VERSION, versionAtLeast } from "./resolve-agy.mjs"
@@ -261,13 +261,17 @@ function runUsageCommand(agyPath, args, { cwd, env, timeoutMs }) {
   })
 }
 
-async function fetchUsage(agyPath, accountDir, { agyVersion, env = process.env, timeoutMs = TIMEOUT_MS }) {
+async function fetchUsage(agyPath, accountDir, { agyVersion, env = process.env, timeoutMs = TIMEOUT_MS, usageCmdOnly = false }) {
   if (!hasIsolatedStoreFile(accountDir)) {
     return {
       windows: [],
       error: "agy-acp: this account is signed out; sign in again",
       signIn: "expired",
     }
+  }
+  const hasUsageSub = agyVersion && versionAtLeast(agyVersion, USAGE_SUBCOMMAND_MIN_VERSION)
+  if (!hasUsageSub && usageCmdOnly) {
+    return { notRead: true, windows: [], signIn: "kept" }
   }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-agy-acp-usage-"))
   try {
@@ -285,9 +289,8 @@ async function fetchUsage(agyPath, accountDir, { agyVersion, env = process.env, 
       PATH: tmpDir + path.delimiter + (baseEnv.PATH ?? baseEnv.Path ?? ""),
       BROWSER: path.join(tmpDir, process.platform === "win32" ? "open.cmd" : "open"),
     }
-    const hasUsageSub = agyVersion && versionAtLeast(agyVersion, USAGE_SUBCOMMAND_MIN_VERSION)
     const args = hasUsageSub
-      ? ["usage", "--output-format", "json", "--gemini-dir", geminiDirOf(accountDir), "--app-data-dir", "antigravity-cli"]
+      ? ["usage", "--output-format", "json"]
       : ["--settings", SESSION_SETTINGS, "--output-format", "json", "--print", "/usage"]
 
     const result = await runUsageCommand(agyPath, args, { cwd: tmpDir, env: childEnv, timeoutMs })
@@ -332,7 +335,11 @@ async function fetchUsage(agyPath, accountDir, { agyVersion, env = process.env, 
 
     try {
       const parsed = parseUsageReport(report, modelsList)
-      return { ...parsed, signIn: "kept" }
+      return {
+        ...parsed,
+        ...(cached?.tier?.name ? { plan: cached.tier.name } : {}),
+        signIn: "kept",
+      }
     } catch (err) {
       return {
         windows: [],
@@ -359,7 +366,7 @@ function keptUntil(reply, at) {
 export async function readUsage(
   agyPath,
   accountDir,
-  { agyVersion, env = process.env, signal, timeoutMs = TIMEOUT_MS, waitMs = CALL_WAIT_MS, now = Date.now } = {},
+  { agyVersion, env = process.env, signal, usageCmdOnly = false, timeoutMs = TIMEOUT_MS, waitMs = CALL_WAIT_MS, now = Date.now } = {},
 ) {
   const asked = now()
   const keptNow = () => {
@@ -376,7 +383,7 @@ export async function readUsage(
   let entry = pending.get(accountDir)
   if (!entry) {
     entry = { waiting: 0 }
-    entry.done = fetchUsage(agyPath, accountDir, { agyVersion, env, timeoutMs })
+    entry.done = fetchUsage(agyPath, accountDir, { agyVersion, env, timeoutMs, usageCmdOnly })
       .catch((err) => ({
         windows: [],
         error: `agy's usage couldn't be read: ${err?.message ?? err}`,

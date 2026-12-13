@@ -140,7 +140,7 @@ export const AgyAcpPlugin = async (host) => {
       ],
       options: [OPTION_SESSION_CARRY, OPTION_USE_G1_CREDITS],
 
-      usage: async (getAuth, _provider, { signal } = {}) => {
+      usage: async (getAuth, _provider, { signal, usageCmdOnly } = {}) => {
         const auth = typeof getAuth === "function" ? await getAuth() : getAuth
         const accountDir = accountDirFromAuth(auth)
         if (!accountDir || !hasIsolatedStoreFile(accountDir)) {
@@ -159,7 +159,7 @@ export const AgyAcpPlugin = async (host) => {
           }
         }
         const version = await getAgyVersion(agy)
-        return readUsage(agy, accountDir, { agyVersion: version, signal })
+        return readUsage(agy, accountDir, { agyVersion: version, signal, usageCmdOnly })
       },
 
       loader: async (getAuth) => {
