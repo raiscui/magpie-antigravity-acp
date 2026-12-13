@@ -6,7 +6,12 @@ import test from "node:test"
 import pluginDefault, { AgyAcpPlugin, PROVIDER_ID } from "../index.mjs"
 import { appDataDirOf, createAccountDir } from "../src/accounts.mjs"
 import { writeCachedModels } from "../src/models.mjs"
-import { createOpenAiBridge } from "../src/openai-bridge.mjs"
+import {
+  buildUsageObject,
+  createOpenAiBridge,
+  estimatePromptTokens,
+  extractUsageFromUpdate,
+} from "../src/openai-bridge.mjs"
 
 function createFakeAgyScript(dir) {
   const scriptPath = path.join(dir, "fake-agy")
@@ -229,6 +234,522 @@ rl.on('line', async (line) => {
         },
       });
       send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_TOOL_CALL_WITH_USAGE') && entry.mcpServers && entry.mcpServers.length > 0) {
+      const mcp = entry.mcpServers[0];
+      const headers = { 'content-type': 'application/json' };
+      for (const h of mcp.headers || []) headers[h.name] = h.value;
+
+      // 0. Initial zero usage notification right after session/new
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 0, size: 1048576 } },
+      });
+
+      const mcpPerm1 = await askPermission({
+        sessionId: params.sessionId,
+        toolCall: { title: 'mcp(magpie/get_weather)' },
+        options: [{ optionId: 'allow_once', kind: 'allow_once' }],
+      });
+      if (mcpPerm1?.outcome?.outcome !== 'selected') throw new Error('Expected MCP permission');
+
+      const listResp = await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'tools/list' }),
+      });
+      const listData = await listResp.json();
+      const firstTool = listData.result.tools[0].name;
+
+      // Step 1 usage_update arrives just before MCP tools/call #1
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 12079,
+            size: 1048576,
+            _meta: {
+              antigravity: {
+                turnUsage: {
+                  inputTokens: 10915,
+                  outputTokens: 1164,
+                  cachedReadTokens: 0,
+                  cachedWriteTokens: 0,
+                  thoughtTokens: 1053,
+                  totalTokens: 12079,
+                },
+              },
+            },
+          },
+        },
+      });
+
+      const callResp1 = await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 101,
+          method: 'tools/call',
+          params: { name: firstTool, arguments: { city: 'Shanghai' } },
+        }),
+      });
+      const callData1 = await callResp1.json();
+
+      // Step 2 cumulative turnUsage arrives just before MCP tools/call #2
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 12372,
+            size: 1048576,
+            _meta: {
+              antigravity: {
+                turnUsage: {
+                  inputTokens: 14352,
+                  outputTokens: 1399,
+                  cachedReadTokens: 8700,
+                  cachedWriteTokens: 0,
+                  thoughtTokens: 1255,
+                  totalTokens: 24451,
+                },
+              },
+            },
+          },
+        },
+      });
+
+      const callResp2 = await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 102,
+          method: 'tools/call',
+          params: { name: firstTool, arguments: { city: 'Beijing' } },
+        }),
+      });
+      const callData2 = await callResp2.json();
+
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: callData1.result.content[0].text + '+' + callData2.result.content[0].text } },
+        },
+      });
+
+      const finalCumUsage = {
+        inputTokens: 16666,
+        outputTokens: 1479,
+        cachedReadTokens: 18788,
+        cachedWriteTokens: 0,
+        thoughtTokens: 1302,
+        totalTokens: 36933,
+      };
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 12482,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: finalCumUsage } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: { stopReason: 'end_turn', usage: finalCumUsage },
+      });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_TOOL_CALL_USED_ONLY') && entry.mcpServers && entry.mcpServers.length > 0) {
+      const mcp = entry.mcpServers[0];
+      const headers = { 'content-type': 'application/json' };
+      for (const h of mcp.headers || []) headers[h.name] = h.value;
+      await askPermission({
+        sessionId: params.sessionId,
+        toolCall: { title: 'mcp(magpie/get_weather)' },
+        options: [{ optionId: 'allow_once', kind: 'allow_once' }],
+      });
+      const listResp = await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'tools/list' }),
+      });
+      const listData = await listResp.json();
+      const firstTool = listData.result.tools[0].name;
+
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'usage_update', used: 42000, size: 1048576 },
+        },
+      });
+      await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 101,
+          method: 'tools/call',
+          params: { name: firstTool, arguments: { city: 'Shenzhen' } },
+        }),
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done used-only' } },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: { stopReason: 'end_turn', usage: { inputTokens: 43000, outputTokens: 50, thoughtTokens: 10 } },
+      });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_INTERROGATE_DELTA_END_TURN')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 12079,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 10915, outputTokens: 1164, cachedReadTokens: 0, thoughtTokens: 1053, totalTokens: 12079 } } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Answer' } } },
+      });
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: { stopReason: 'end_turn', usage: { inputTokens: 10915, outputTokens: 1170, cachedReadTokens: 0, thoughtTokens: 1053, totalTokens: 12085 } },
+      });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_INTERROGATE_1A_SSE_TAIL')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 19668,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 10915, cachedReadTokens: 8700, outputTokens: 1053, thoughtTokens: 1053, totalTokens: 20668 } } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } } },
+      });
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: { stopReason: 'end_turn', usage: { inputTokens: 10915, cachedReadTokens: 8700, outputTokens: 1164, thoughtTokens: 1053, totalTokens: 20779 } },
+      });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_INTERROGATE_1TOK_END_TURN')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 12079,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 10915, outputTokens: 1164, cachedReadTokens: 0, thoughtTokens: 1053, totalTokens: 12079 } } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Answer' } } },
+      });
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: { stopReason: 'end_turn', usage: { inputTokens: 10916, outputTokens: 1170, cachedReadTokens: 0, thoughtTokens: 1053, totalTokens: 12086 } },
+      });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_INTERROGATE_TOOL_TWO_UPDATES') && entry.mcpServers && entry.mcpServers.length > 0) {
+      const mcp = entry.mcpServers[0];
+      const headers = { 'content-type': 'application/json' };
+      for (const h of mcp.headers || []) headers[h.name] = h.value;
+      await askPermission({
+        sessionId: params.sessionId,
+        toolCall: { title: 'mcp(magpie/get_weather)' },
+        options: [{ optionId: 'allow_once', kind: 'allow_once' }],
+      });
+      const listData = await (await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'tools/list' }),
+      })).json();
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 20668,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 10915, cachedReadTokens: 8700, outputTokens: 1053, thoughtTokens: 1053, totalTokens: 20668 } } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 20779,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 10915, cachedReadTokens: 8700, outputTokens: 1164, thoughtTokens: 1053, totalTokens: 20779 } } },
+          },
+        },
+      });
+      await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'tools/call', params: { name: listData.result.tools[0].name, arguments: { city: 'SH' } } }),
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_INTERROGATE_TWO_INTERNAL_STEPS')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 12079,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 10915, cachedReadTokens: 0, outputTokens: 1164, thoughtTokens: 1053, totalTokens: 12079 } } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 12372,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 14352, cachedReadTokens: 8700, outputTokens: 1399, thoughtTokens: 1255, totalTokens: 24451 } } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } } },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_INTERROGATE_TRAILING_USED')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 12079,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 10915, outputTokens: 1164, cachedReadTokens: 8000, thoughtTokens: 1053, totalTokens: 12079 } } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello' } } },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 12079, size: 1048576 } },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_INTERROGATE_MISSING_CACHE') && entry.mcpServers && entry.mcpServers.length > 0) {
+      const mcp = entry.mcpServers[0];
+      const headers = { 'content-type': 'application/json' };
+      for (const h of mcp.headers || []) headers[h.name] = h.value;
+      await askPermission({
+        sessionId: params.sessionId,
+        toolCall: { title: 'mcp(magpie/get_weather)' },
+        options: [{ optionId: 'allow_once', kind: 'allow_once' }],
+      });
+      const listData = await (await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'tools/list' }),
+      })).json();
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 12079,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 10915, outputTokens: 1164, cachedReadTokens: 0, thoughtTokens: 1053, totalTokens: 12079 } } },
+          },
+        },
+      });
+      await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'tools/call', params: { name: listData.result.tools[0].name, arguments: { city: 'SH' } } }),
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: 12372,
+            size: 1048576,
+            _meta: { antigravity: { turnUsage: { inputTokens: 14352, outputTokens: 1399, cachedReadTokens: 8700, thoughtTokens: 1255, totalTokens: 24451 } } },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done' } } },
+      });
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: { stopReason: 'end_turn', usage: { inputTokens: 14352, outputTokens: 1399, thoughtTokens: 1255 } },
+      });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_INTERROGATE_USED_ONLY_END')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 42000, size: 1048576 } },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Here is a 20-token detailed reply from the model.' } } },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_PARKED_HANG_ON_RESUME') && entry.mcpServers && entry.mcpServers.length > 0) {
+      fs.writeFileSync(path.join(path.dirname(__filename), 'last-hang-pid.txt'), String(process.pid));
+      const mcp = entry.mcpServers[0];
+      const headers = { 'content-type': 'application/json' };
+      for (const h of mcp.headers || []) headers[h.name] = h.value;
+      const listData = await (await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'tools/list' }),
+      })).json();
+      await (await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 101,
+          method: 'tools/call',
+          params: { name: listData.result.tools[0].name, arguments: { city: 'Shanghai' } },
+        }),
+      })).text();
+      // Simulate hanging on resumed tool result until stdin closes or process is killed
+      return;
+    }
+
+    if (textBlock.includes('TRIGGER_MULTI_STEP_SLOW_CHAIN') && entry.mcpServers && entry.mcpServers.length > 0) {
+      const mcp = entry.mcpServers[0];
+      const headers = { 'content-type': 'application/json' };
+      for (const h of mcp.headers || []) headers[h.name] = h.value;
+      const listData = await (await fetch(mcp.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'tools/list' }),
+      })).json();
+      const firstTool = listData.result.tools[0].name;
+      for (let step = 1; step <= 3; step++) {
+        if (step > 1) await new Promise((r) => setTimeout(r, 500));
+        await (await fetch(mcp.url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 100 + step,
+            method: 'tools/call',
+            params: { name: firstTool, arguments: { city: 'Step' + step } },
+          }),
+        })).text();
+      }
+      await new Promise((r) => setTimeout(r, 500));
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Chain finished' } } },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 1200, outputTokens: 30 } } });
       return;
     }
 
@@ -642,6 +1163,723 @@ test("Magpie plugin contract: AgyAcpPlugin exports config, auth, usage, loader, 
     else process.env.AGY_ACP_STATE_DIR = origState
     if (origAgy === undefined) delete process.env.AGY_PATH
     else process.env.AGY_PATH = origAgy
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+function parseSseUsage(sseText) {
+  const chunks = []
+  for (const line of sseText.split(/\r?\n/)) {
+    if (!line.startsWith("data: ") || line === "data: [DONE]") continue
+    chunks.push(JSON.parse(line.slice(6)))
+  }
+  return chunks.at(-1)?.usage
+}
+
+test("usage normalization: extractUsageFromUpdate, buildUsageObject, and estimatePromptTokens", () => {
+  assert.equal(buildUsageObject({ used: 0, size: 1048576 }), undefined)
+  assert.deepEqual(extractUsageFromUpdate({ sessionUpdate: "usage_update", used: 42000, size: 1048576 }), {
+    prompt_tokens: 42000,
+    completion_tokens: 0,
+    total_tokens: 42000,
+  })
+
+  // OpenAI usage passes through cleanly without double-adding cached or thought tokens
+  assert.deepEqual(
+    buildUsageObject({
+      prompt_tokens: 12137,
+      completion_tokens: 235,
+      total_tokens: 12372,
+      prompt_tokens_details: { cached_tokens: 8700 },
+      completion_tokens_details: { reasoning_tokens: 202 },
+    }),
+    {
+      prompt_tokens: 12137,
+      completion_tokens: 235,
+      total_tokens: 12372,
+      prompt_tokens_details: { cached_tokens: 8700 },
+      completion_tokens_details: { reasoning_tokens: 202 },
+    },
+  )
+
+  // Cumulative turnUsage diffing across steps and duplicate end_turn dedup
+  const state = { lastTurnUsage: null }
+  assert.equal(extractUsageFromUpdate({ sessionUpdate: "usage_update", used: 0, size: 1048576 }, state), undefined)
+  assert.deepEqual(
+    extractUsageFromUpdate(
+      {
+        sessionUpdate: "usage_update",
+        used: 12079,
+        size: 1048576,
+        _meta: {
+          antigravity: {
+            turnUsage: { inputTokens: 10915, outputTokens: 1164, cachedReadTokens: 0, thoughtTokens: 1053 },
+          },
+        },
+      },
+      state,
+    ),
+    {
+      prompt_tokens: 10915,
+      completion_tokens: 1164,
+      total_tokens: 12079,
+      completion_tokens_details: { reasoning_tokens: 1053 },
+    },
+  )
+  assert.deepEqual(
+    extractUsageFromUpdate(
+      {
+        sessionUpdate: "usage_update",
+        used: 12372,
+        size: 1048576,
+        _meta: {
+          antigravity: {
+            turnUsage: { inputTokens: 14352, outputTokens: 1399, cachedReadTokens: 8700, thoughtTokens: 1255 },
+          },
+        },
+      },
+      state,
+    ),
+    {
+      prompt_tokens: 12137,
+      completion_tokens: 235,
+      total_tokens: 12372,
+      prompt_tokens_details: { cached_tokens: 8700 },
+      completion_tokens_details: { reasoning_tokens: 202 },
+    },
+  )
+  assert.equal(
+    extractUsageFromUpdate(
+      {
+        sessionUpdate: "usage_update",
+        used: 12372,
+        size: 1048576,
+        _meta: {
+          antigravity: {
+            turnUsage: { inputTokens: 14352, outputTokens: 1399, cachedReadTokens: 8700, thoughtTokens: 1255 },
+          },
+        },
+      },
+      state,
+    ),
+    undefined,
+  )
+
+  // Image/audio base64 payloads do not blow up token estimate
+  const est = estimatePromptTokens(
+    [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Describe this image" },
+          { type: "image_url", image_url: { url: "data:image/png;base64," + "A".repeat(400_000) } },
+        ],
+      },
+    ],
+    [{ type: "function", function: { name: "ping", parameters: { type: "object" } } }],
+  )
+  assert.ok(est > 200 && est < 1000, `expected bounded image token estimate, got ${est}`)
+
+  // Finding 4b: explicit totalTokens wins over lagging outer usedHint
+  assert.deepEqual(
+    extractUsageFromUpdate(
+      {
+        sessionUpdate: "usage_update",
+        used: 12372,
+        size: 1048576,
+        _meta: {
+          antigravity: {
+            turnUsage: {
+              inputTokens: 14352,
+              outputTokens: 1399,
+              cachedReadTokens: 8700,
+              thoughtTokens: 1255,
+              totalTokens: 24451,
+            },
+          },
+        },
+      },
+      { lastTurnUsage: null },
+    ),
+    {
+      prompt_tokens: 23052,
+      completion_tokens: 1399,
+      total_tokens: 24451,
+      prompt_tokens_details: { cached_tokens: 8700 },
+      completion_tokens_details: { reasoning_tokens: 1255 },
+    },
+  )
+
+  // Finding 4a / B1: multi-step outputTokens excluding thoughtTokens preserves dTotal & adds dThought
+  const stExcl = { lastTurnUsage: null }
+  assert.deepEqual(
+    extractUsageFromUpdate(
+      {
+        sessionUpdate: "usage_update",
+        used: 1400,
+        _meta: {
+          antigravity: {
+            turnUsage: { inputTokens: 1000, outputTokens: 100, cachedReadTokens: 0, thoughtTokens: 300, totalTokens: 1400 },
+          },
+        },
+      },
+      stExcl,
+    ),
+    {
+      prompt_tokens: 1000,
+      completion_tokens: 400,
+      total_tokens: 1400,
+      completion_tokens_details: { reasoning_tokens: 300 },
+    },
+  )
+  assert.deepEqual(
+    extractUsageFromUpdate(
+      {
+        sessionUpdate: "usage_update",
+        used: 1450,
+        _meta: {
+          antigravity: {
+            turnUsage: { inputTokens: 1200, outputTokens: 350, cachedReadTokens: 800, thoughtTokens: 500, totalTokens: 2850 },
+          },
+        },
+      },
+      stExcl,
+    ),
+    {
+      prompt_tokens: 1000,
+      completion_tokens: 450,
+      total_tokens: 1450,
+      prompt_tokens_details: { cached_tokens: 800 },
+      completion_tokens_details: { reasoning_tokens: 200 },
+    },
+  )
+
+  // Finding 4a / B2: multi-step inputTokens including cachedReadTokens with usedHint=0 does not double-count dCached
+  const stIncl = { lastTurnUsage: null }
+  extractUsageFromUpdate(
+    {
+      sessionUpdate: "usage_update",
+      used: 10200,
+      _meta: {
+        antigravity: {
+          turnUsage: { inputTokens: 10000, outputTokens: 200, cachedReadTokens: 0, totalTokens: 10200 },
+        },
+      },
+    },
+    stIncl,
+  )
+  assert.deepEqual(
+    extractUsageFromUpdate(
+      {
+        _meta: {
+          antigravity: {
+            turnUsage: { inputTokens: 22000, outputTokens: 400, cachedReadTokens: 8000, totalTokens: 22400 },
+          },
+        },
+      },
+      stIncl,
+    ),
+    {
+      prompt_tokens: 12000,
+      completion_tokens: 200,
+      total_tokens: 12200,
+      prompt_tokens_details: { cached_tokens: 8000 },
+    },
+  )
+
+  // Finding 4c: used <= completion does not invent duplicate prompt_tokens; mixed layout solves cached + thought jointly
+  assert.deepEqual(buildUsageObject({ used: 500, outputTokens: 500 }), {
+    prompt_tokens: 0,
+    completion_tokens: 500,
+    total_tokens: 500,
+  })
+  assert.deepEqual(
+    buildUsageObject({
+      inputTokens: 9000,
+      cachedReadTokens: 8000,
+      outputTokens: 100,
+      thoughtTokens: 300,
+      totalTokens: 9400,
+    }),
+    {
+      prompt_tokens: 9000,
+      completion_tokens: 400,
+      total_tokens: 9400,
+      prompt_tokens_details: { cached_tokens: 8000 },
+      completion_tokens_details: { reasoning_tokens: 300 },
+    },
+  )
+  assert.deepEqual(
+    buildUsageObject({
+      inputTokens: 1000,
+      cachedReadTokens: 500,
+      outputTokens: 100,
+      thoughtTokens: 50,
+      totalTokens: 1150,
+    }),
+    {
+      prompt_tokens: 1000,
+      completion_tokens: 150,
+      total_tokens: 1150,
+      prompt_tokens_details: { cached_tokens: 500 },
+      completion_tokens_details: { reasoning_tokens: 50 },
+    },
+  )
+})
+
+test("SSE tool_calls emit per-step usage without include_usage, support used-only updates, and fall back when silent", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-usage-e2e-"))
+  const origState = process.env.AGY_ACP_STATE_DIR
+  process.env.AGY_ACP_STATE_DIR = tmp
+  const fakeAgy = createFakeAgyScript(tmp)
+
+  const { accountDir } = createAccountDir({ env: { AGY_ACP_STATE_DIR: tmp } })
+  fs.writeFileSync(path.join(appDataDirOf(accountDir), "oauth_creds.json"), '{"ok":true}', { mode: 0o600 })
+  writeCachedModels(accountDir, {
+    updatedAt: Date.now(),
+    models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["high"], defaultEffort: "high" }],
+  })
+
+  const bridge = createOpenAiBridge({ agyPath: fakeAgy, env: { ...process.env, AGY_ACP_STATE_DIR: tmp } })
+  const toolsDef = [
+    {
+      type: "function",
+      function: {
+        name: "get_weather",
+        description: "Weather lookup",
+        parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+      },
+    },
+  ]
+
+  try {
+    // 1. Real agy cumulative turnUsage across 2 tool_calls + stop, WITHOUT stream_options.include_usage
+    const msgs1 = [{ role: "user", content: "TRIGGER_TOOL_CALL_WITH_USAGE multi-step" }]
+    const r1 = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, messages: msgs1, tools: toolsDef }),
+    })
+    assert.equal(r1.status, 200)
+    const sse1 = await r1.text()
+    const u1 = parseSseUsage(sse1)
+    assert.deepEqual(u1, {
+      prompt_tokens: 10915,
+      completion_tokens: 1164,
+      total_tokens: 12079,
+      completion_tokens_details: { reasoning_tokens: 1053 },
+    })
+    const tc1Match = /"id":"(call_[^"]+)","type":"function","function":\{"name":"get_weather","arguments":("\{\\"city\\":\\"Shanghai\\"\}")\}/.exec(sse1)
+    assert.ok(tc1Match, "expected tool_call #1 in SSE")
+
+    const msgs2 = [
+      ...msgs1,
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: tc1Match[1], type: "function", function: { name: "get_weather", arguments: '{"city":"Shanghai"}' } }],
+      },
+      { role: "tool", tool_call_id: tc1Match[1], content: "Cloudy" },
+    ]
+    const r2 = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, messages: msgs2, tools: toolsDef }),
+    })
+    assert.equal(r2.status, 200)
+    const sse2 = await r2.text()
+    const u2 = parseSseUsage(sse2)
+    assert.deepEqual(u2, {
+      prompt_tokens: 12137,
+      completion_tokens: 235,
+      total_tokens: 12372,
+      prompt_tokens_details: { cached_tokens: 8700 },
+      completion_tokens_details: { reasoning_tokens: 202 },
+    })
+    const tc2Match = /"id":"(call_[^"]+)","type":"function","function":\{"name":"get_weather","arguments":("\{\\"city\\":\\"Beijing\\"\}")\}/.exec(sse2)
+    assert.ok(tc2Match, "expected tool_call #2 in SSE")
+
+    const msgs3 = [
+      ...msgs2,
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: tc2Match[1], type: "function", function: { name: "get_weather", arguments: '{"city":"Beijing"}' } }],
+      },
+      { role: "tool", tool_call_id: tc2Match[1], content: "Sunny" },
+    ]
+    const r3 = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, messages: msgs3, tools: toolsDef }),
+    })
+    assert.equal(r3.status, 200)
+    const sse3 = await r3.text()
+    const u3 = parseSseUsage(sse3)
+    assert.deepEqual(u3, {
+      prompt_tokens: 12402,
+      completion_tokens: 80,
+      total_tokens: 12482,
+      prompt_tokens_details: { cached_tokens: 10088 },
+      completion_tokens_details: { reasoning_tokens: 47 },
+    })
+
+    // 2. Standard ACP { used, size } usage_update without turnUsage
+    const usedMsgs = [{ role: "user", content: "TRIGGER_TOOL_CALL_USED_ONLY" }]
+    const rUsed = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, messages: usedMsgs, tools: toolsDef }),
+    })
+    const sseUsed = await rUsed.text()
+    const uUsed = parseSseUsage(sseUsed)
+    assert.equal(uUsed.prompt_tokens, 42000)
+    assert.ok(uUsed.completion_tokens > 0, `expected estimated completion_tokens > 0, got ${uUsed.completion_tokens}`)
+    assert.equal(uUsed.total_tokens, 42000 + uUsed.completion_tokens)
+
+    // 3. Silent tool_call (no usage_update before tools/call) falls back to non-zero token estimate in both streaming and JSON modes
+    const silentPayload = "A".repeat(4000)
+    const silentStreamRes = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: true,
+        messages: [{ role: "user", content: `TRIGGER_TOOL_CALL ${silentPayload}` }],
+        tools: toolsDef,
+      }),
+    })
+    const silentStreamUsage = parseSseUsage(await silentStreamRes.text())
+    assert.ok(silentStreamUsage.prompt_tokens >= 1000, `expected estimated prompt_tokens >= 1000, got ${silentStreamUsage?.prompt_tokens}`)
+    assert.ok(silentStreamUsage.completion_tokens > 0)
+
+    const silentJsonRes = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: false,
+        messages: [{ role: "user", content: `TRIGGER_TOOL_CALL ${silentPayload}` }],
+        tools: toolsDef,
+      }),
+    })
+    const silentJson = await silentJsonRes.json()
+    assert.ok(silentJson.usage.prompt_tokens >= 1000)
+    assert.ok(silentJson.usage.completion_tokens > 0)
+  } finally {
+    await bridge.closeAll()
+    if (origState === undefined) delete process.env.AGY_ACP_STATE_DIR
+    else process.env.AGY_ACP_STATE_DIR = origState
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test("interrogate regressions: within-turn usage merging, omitted cachedReadTokens, and used-only completion fallback", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-interrogate-reg-"))
+  const origState = process.env.AGY_ACP_STATE_DIR
+  process.env.AGY_ACP_STATE_DIR = tmp
+  const fakeAgy = createFakeAgyScript(tmp)
+
+  const { accountDir } = createAccountDir({ env: { AGY_ACP_STATE_DIR: tmp } })
+  fs.writeFileSync(path.join(appDataDirOf(accountDir), "oauth_creds.json"), '{"ok":true}', { mode: 0o600 })
+  writeCachedModels(accountDir, {
+    updatedAt: Date.now(),
+    models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["high"], defaultEffort: "high" }],
+  })
+
+  const bridge = createOpenAiBridge({ agyPath: fakeAgy, env: { ...process.env, AGY_ACP_STATE_DIR: tmp } })
+  const toolsDef = [
+    {
+      type: "function",
+      function: {
+        name: "get_weather",
+        description: "Weather lookup",
+        parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+      },
+    },
+  ]
+
+  try {
+    // 1. Tail output delta in promptResult.usage preserves earlier prompt/cached/reasoning
+    const d1Res = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", messages: [{ role: "user", content: "TRIGGER_INTERROGATE_DELTA_END_TURN" }] }),
+    })
+    assert.deepEqual((await d1Res.json()).usage, {
+      prompt_tokens: 10915,
+      completion_tokens: 1170,
+      total_tokens: 12085,
+      completion_tokens_details: { reasoning_tokens: 1053 },
+    })
+
+    // 2. 1A SSE tail delta with cached tokens
+    const s1aRes = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, messages: [{ role: "user", content: "TRIGGER_INTERROGATE_1A_SSE_TAIL" }] }),
+    })
+    assert.deepEqual(parseSseUsage(await s1aRes.text()), {
+      prompt_tokens: 19615,
+      completion_tokens: 1164,
+      total_tokens: 20779,
+      prompt_tokens_details: { cached_tokens: 8700 },
+      completion_tokens_details: { reasoning_tokens: 1053 },
+    })
+
+    // 3. Tail +1 inputToken + +6 outputTokens merges with step baseline
+    const t1Res = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", messages: [{ role: "user", content: "TRIGGER_INTERROGATE_1TOK_END_TURN" }] }),
+    })
+    assert.deepEqual((await t1Res.json()).usage, {
+      prompt_tokens: 10916,
+      completion_tokens: 1170,
+      total_tokens: 12086,
+      completion_tokens_details: { reasoning_tokens: 1053 },
+    })
+
+    // 4. 1B: two usage_updates in one tool_calls step keep cached + reasoning without used inflation
+    const t2Res = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, tools: toolsDef, messages: [{ role: "user", content: "TRIGGER_INTERROGATE_TOOL_TWO_UPDATES" }] }),
+    })
+    assert.deepEqual(parseSseUsage(await t2Res.text()), {
+      prompt_tokens: 19615,
+      completion_tokens: 1164,
+      total_tokens: 20779,
+      prompt_tokens_details: { cached_tokens: 8700 },
+      completion_tokens_details: { reasoning_tokens: 1053 },
+    })
+
+    // 5. 1C: two LLM sub-steps inside one HTTP turn sum completion & reasoning and keep latest step context
+    const subRes = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", messages: [{ role: "user", content: "TRIGGER_INTERROGATE_TWO_INTERNAL_STEPS" }] }),
+    })
+    assert.deepEqual((await subRes.json()).usage, {
+      prompt_tokens: 12137,
+      completion_tokens: 1399,
+      total_tokens: 13536,
+      prompt_tokens_details: { cached_tokens: 8700 },
+      completion_tokens_details: { reasoning_tokens: 1255 },
+    })
+
+    // 6. Trailing bare { used, size } does not overwrite richer turnUsage details
+    const trailRes = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, messages: [{ role: "user", content: "TRIGGER_INTERROGATE_TRAILING_USED" }] }),
+    })
+    assert.deepEqual(parseSseUsage(await trailRes.text()), {
+      prompt_tokens: 10915,
+      completion_tokens: 1164,
+      total_tokens: 12079,
+      prompt_tokens_details: { cached_tokens: 8000 },
+      completion_tokens_details: { reasoning_tokens: 1053 },
+    })
+
+    // 7. Finding 2: promptResult.usage omitting cachedReadTokens stays per-step delta on end_turn
+    const m1 = [{ role: "user", content: "TRIGGER_INTERROGATE_MISSING_CACHE" }]
+    const mc1 = await (await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", tools: toolsDef, messages: m1 }),
+    })).json()
+    assert.deepEqual(mc1.usage, {
+      prompt_tokens: 10915,
+      completion_tokens: 1164,
+      total_tokens: 12079,
+      completion_tokens_details: { reasoning_tokens: 1053 },
+    })
+    const mc2 = await (await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        tools: toolsDef,
+        messages: [...m1, mc1.choices[0].message, { role: "tool", tool_call_id: mc1.choices[0].message.tool_calls[0].id, content: "ok" }],
+      }),
+    })).json()
+    assert.deepEqual(mc2.usage, {
+      prompt_tokens: 12137,
+      completion_tokens: 235,
+      total_tokens: 12372,
+      prompt_tokens_details: { cached_tokens: 8700 },
+      completion_tokens_details: { reasoning_tokens: 202 },
+    })
+
+    // 8. Finding 3: bare { used, size } on end_turn still populates estimated non-zero completion_tokens
+    const uoEnd = await (await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", messages: [{ role: "user", content: "TRIGGER_INTERROGATE_USED_ONLY_END" }] }),
+    })).json()
+    assert.equal(uoEnd.usage.prompt_tokens, 42000)
+    assert.ok(uoEnd.usage.completion_tokens > 0)
+    assert.equal(uoEnd.usage.total_tokens, 42000 + uoEnd.usage.completion_tokens)
+  } finally {
+    await bridge.closeAll()
+    if (origState === undefined) delete process.env.AGY_ACP_STATE_DIR
+    else process.env.AGY_ACP_STATE_DIR = origState
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+async function waitForPidExit(pid, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0)
+    } catch (err) {
+      if (err && err.code === "ESRCH") return
+    }
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  throw new Error(`Process ${pid} still alive after ${timeoutMs}ms`)
+}
+
+test("resumed parked turn abort, stream cancel, and per-active-turn timeout manage agy lifecycle cleanly", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-cancel-timeout-"))
+  const origState = process.env.AGY_ACP_STATE_DIR
+  process.env.AGY_ACP_STATE_DIR = tmp
+  const fakeAgy = createFakeAgyScript(tmp)
+  const pidFile = path.join(tmp, "last-hang-pid.txt")
+
+  const { accountDir } = createAccountDir({ env: { AGY_ACP_STATE_DIR: tmp } })
+  fs.writeFileSync(path.join(appDataDirOf(accountDir), "oauth_creds.json"), '{"ok":true}', { mode: 0o600 })
+  writeCachedModels(accountDir, {
+    updatedAt: Date.now(),
+    models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["high"], defaultEffort: "high" }],
+  })
+
+  const bridge = createOpenAiBridge({
+    agyPath: fakeAgy,
+    env: { ...process.env, AGY_ACP_STATE_DIR: tmp },
+    streamStartKeepaliveMs: 30,
+  })
+  const fastTimeoutBridge = createOpenAiBridge({
+    agyPath: fakeAgy,
+    env: { ...process.env, AGY_ACP_STATE_DIR: tmp },
+    turnTimeoutMs: 1200,
+  })
+  const toolsDef = [
+    {
+      type: "function",
+      function: {
+        name: "get_weather",
+        description: "Weather lookup",
+        parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+      },
+    },
+  ]
+
+  try {
+    // 1. Aborting resumed parked turn returns 499, clears parkedTurns, and terminates agy PID
+    const m1 = [{ role: "user", content: "TRIGGER_PARKED_HANG_ON_RESUME abort case" }]
+    const r1 = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", tools: toolsDef, messages: m1 }),
+    })
+    assert.equal(r1.status, 200)
+    const j1 = await r1.json()
+    assert.equal(bridge._parkedCount(), 1)
+    const pid1 = Number(fs.readFileSync(pidFile, "utf8").trim())
+    assert.ok(pid1 > 0)
+    process.kill(pid1, 0)
+
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 50)
+    const r2 = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      signal: ac.signal,
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        tools: toolsDef,
+        messages: [...m1, j1.choices[0].message, { role: "tool", tool_call_id: j1.choices[0].message.tool_calls[0].id, content: "ok" }],
+      }),
+    })
+    assert.equal(r2.status, 499)
+    assert.equal(bridge._parkedCount(), 0)
+    await waitForPidExit(pid1, 2000)
+
+    // 2. Cancelling SSE reader on resumed parked turn clears parkedTurns and terminates agy PID
+    const s1Msgs = [{ role: "user", content: "TRIGGER_PARKED_HANG_ON_RESUME stream cancel case" }]
+    const sr1 = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", stream: true, tools: toolsDef, messages: s1Msgs }),
+    })
+    assert.equal(sr1.status, 200)
+    const sse1 = await sr1.text()
+    const tcMatch = /"id":"(call_[^"]+)","type":"function","function":\{"name":"get_weather","arguments":"/.exec(sse1)
+    assert.ok(tcMatch)
+    assert.equal(bridge._parkedCount(), 1)
+    const pid2 = Number(fs.readFileSync(pidFile, "utf8").trim())
+
+    const sr2 = await bridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        stream: true,
+        tools: toolsDef,
+        messages: [
+          ...s1Msgs,
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ id: tcMatch[1], type: "function", function: { name: "get_weather", arguments: '{"city":"Shanghai"}' } }],
+          },
+          { role: "tool", tool_call_id: tcMatch[1], content: "ok" },
+        ],
+      }),
+    })
+    assert.equal(sr2.status, 200)
+    const reader = sr2.body.getReader()
+    await reader.read()
+    await reader.cancel()
+    assert.equal(bridge._parkedCount(), 0)
+    await waitForPidExit(pid2, 2000)
+
+    // 3a. Multi-step chain > turnTimeoutMs (3 x 500ms = ~1500ms > 1200ms) succeeds when each step < 1200ms
+    let chainMsgs = [{ role: "user", content: "TRIGGER_MULTI_STEP_SLOW_CHAIN" }]
+    let finishedChain = false
+    for (let turn = 1; turn <= 4; turn++) {
+      const resp = await fastTimeoutBridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ model: "gemini-4-neon", tools: toolsDef, messages: chainMsgs }),
+      })
+      assert.equal(resp.status, 200)
+      const json = await resp.json()
+      if (json.choices[0].finish_reason === "stop") {
+        assert.equal(json.choices[0].message.content, "Chain finished")
+        finishedChain = true
+        break
+      }
+      assert.equal(json.choices[0].finish_reason, "tool_calls")
+      const tc = json.choices[0].message.tool_calls[0]
+      chainMsgs = [
+        ...chainMsgs,
+        json.choices[0].message,
+        { role: "tool", tool_call_id: tc.id, content: "step-" + turn },
+      ]
+    }
+    assert.equal(finishedChain, true)
+    assert.equal(fastTimeoutBridge._parkedCount(), 0)
+
+    // 3b. Resumed parked turn that hangs hits per-active-turn timeout (504) and kills agy PID
+    const hangMsgs = [{ role: "user", content: "TRIGGER_PARKED_HANG_ON_RESUME timeout case" }]
+    const hr1 = await fastTimeoutBridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gemini-4-neon", tools: toolsDef, messages: hangMsgs }),
+    })
+    assert.equal(hr1.status, 200)
+    const hj1 = await hr1.json()
+    const pid3 = Number(fs.readFileSync(pidFile, "utf8").trim())
+
+    const hr2 = await fastTimeoutBridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gemini-4-neon",
+        tools: toolsDef,
+        messages: [...hangMsgs, hj1.choices[0].message, { role: "tool", tool_call_id: hj1.choices[0].message.tool_calls[0].id, content: "ok" }],
+      }),
+    })
+    assert.equal(hr2.status, 504)
+    assert.equal(fastTimeoutBridge._parkedCount(), 0)
+    await waitForPidExit(pid3, 2000)
+  } finally {
+    await bridge.closeAll()
+    await fastTimeoutBridge.closeAll()
+    if (origState === undefined) delete process.env.AGY_ACP_STATE_DIR
+    else process.env.AGY_ACP_STATE_DIR = origState
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })

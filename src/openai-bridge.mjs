@@ -313,20 +313,225 @@ function formatSingleTurnBlocks(msgs) {
   return blocks
 }
 
-function buildUsageObject(usage) {
+function toNonNegInt(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
+}
+
+function hasTokenUsageFields(obj) {
+  if (!obj || typeof obj !== "object") return false
+  return (
+    obj.inputTokens !== undefined ||
+    obj.input_tokens !== undefined ||
+    obj.prompt_tokens !== undefined ||
+    obj.outputTokens !== undefined ||
+    obj.output_tokens !== undefined ||
+    obj.completion_tokens !== undefined ||
+    obj.cachedReadTokens !== undefined ||
+    obj.cached_read_tokens !== undefined ||
+    obj.thoughtTokens !== undefined ||
+    obj.thought_tokens !== undefined ||
+    obj.prompt_tokens_details !== undefined ||
+    obj.completion_tokens_details !== undefined
+  )
+}
+
+export function buildUsageObject(usage, { usedHint = 0, allowUsedPromptFallback = true } = {}) {
   if (!usage || typeof usage !== "object") return undefined
-  const prompt = Number(usage.inputTokens ?? usage.input_tokens ?? usage.prompt_tokens ?? 0)
-  const output = Number(usage.outputTokens ?? usage.output_tokens ?? usage.completion_tokens ?? 0)
-  const thought = Number(usage.thoughtTokens ?? usage.thought_tokens ?? 0)
-  const cached = Number(usage.cachedReadTokens ?? usage.cached_read_tokens ?? 0)
-  const completion = output + thought
+  const hasOpenAiPrompt = usage.prompt_tokens !== undefined
+  const rawInput = toNonNegInt(usage.inputTokens ?? usage.input_tokens ?? usage.prompt_tokens)
+  const rawOutput = toNonNegInt(usage.outputTokens ?? usage.output_tokens ?? usage.completion_tokens)
+  const thought = toNonNegInt(usage.thoughtTokens ?? usage.thought_tokens ?? usage.completion_tokens_details?.reasoning_tokens)
+  const cached = toNonNegInt(usage.cachedReadTokens ?? usage.cached_read_tokens ?? usage.prompt_tokens_details?.cached_tokens)
+  const rawTotal = toNonNegInt(usage.totalTokens ?? usage.total_tokens)
+  const used = toNonNegInt(usage.used ?? usedHint)
+
+  const defaultPrompt = hasOpenAiPrompt ? rawInput : rawInput + cached
+  const baseComp = thought > 0 ? Math.max(rawOutput, thought) : rawOutput
+  const c1 = { p: defaultPrompt, c: baseComp }
+  const c3 = !hasOpenAiPrompt && cached > 0 && rawInput >= cached ? { p: rawInput, c: baseComp } : null
+  const c2 = thought > 0 && rawOutput > 0 ? { p: defaultPrompt, c: rawOutput + thought } : null
+  const c4 =
+    !hasOpenAiPrompt && cached > 0 && rawInput >= cached && thought > 0 && rawOutput > 0
+      ? { p: rawInput, c: rawOutput + thought }
+      : null
+
+  const refTotal = rawTotal || used
+  let chosen = c1
+  if (refTotal > 0) {
+    const exact = [c1, c3, c2, c4].find((cand) => cand && cand.p + cand.c === refTotal)
+    if (exact) {
+      chosen = exact
+    } else if (c3 && Math.abs(c3.p + c3.c - refTotal) < Math.abs(c1.p + c1.c - refTotal)) {
+      chosen = c3
+    }
+  }
+
+  let prompt = chosen.p
+  const completion = chosen.c
+  if (cached > 0 && prompt < cached) {
+    prompt = cached
+  }
+  if (allowUsedPromptFallback && prompt === 0 && used > completion) {
+    prompt = used - completion
+  }
+
+  const total = rawTotal > 0 && rawTotal >= prompt + completion ? rawTotal : prompt + completion
+  if (prompt === 0 && completion === 0 && total === 0) return undefined
+
   return {
     prompt_tokens: prompt,
     completion_tokens: completion,
-    total_tokens: Number(usage.totalTokens ?? usage.total_tokens ?? prompt + completion),
+    total_tokens: total,
     ...(cached > 0 ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
     ...(thought > 0 ? { completion_tokens_details: { reasoning_tokens: thought } } : {}),
   }
+}
+
+function extractTurnUsageDelta(rawUsage, turnState, usedHint = 0) {
+  if (!rawUsage || typeof rawUsage !== "object") {
+    return usedHint > 0 ? buildUsageObject({ used: usedHint }) : undefined
+  }
+  if (!hasTokenUsageFields(rawUsage)) {
+    return buildUsageObject(rawUsage, { usedHint })
+  }
+
+  const prev = turnState?.lastTurnUsage
+  const rawInput = toNonNegInt(rawUsage.inputTokens ?? rawUsage.input_tokens ?? rawUsage.prompt_tokens)
+  const rawOutput = toNonNegInt(rawUsage.outputTokens ?? rawUsage.output_tokens ?? rawUsage.completion_tokens)
+  const hasCached =
+    rawUsage.cachedReadTokens !== undefined ||
+    rawUsage.cached_read_tokens !== undefined ||
+    rawUsage.prompt_tokens_details?.cached_tokens !== undefined
+  const hasThought =
+    rawUsage.thoughtTokens !== undefined ||
+    rawUsage.thought_tokens !== undefined ||
+    rawUsage.completion_tokens_details?.reasoning_tokens !== undefined
+  const hasTotal = rawUsage.totalTokens !== undefined || rawUsage.total_tokens !== undefined
+
+  const canCarryMissing =
+    prev !== null && prev !== undefined && rawInput >= prev.inputTokens && rawOutput >= prev.outputTokens
+
+  const cum = {
+    inputTokens: rawInput,
+    outputTokens: rawOutput,
+    cachedReadTokens: hasCached
+      ? toNonNegInt(
+          rawUsage.cachedReadTokens ?? rawUsage.cached_read_tokens ?? rawUsage.prompt_tokens_details?.cached_tokens,
+        )
+      : canCarryMissing
+        ? prev.cachedReadTokens
+        : 0,
+    thoughtTokens: hasThought
+      ? toNonNegInt(
+          rawUsage.thoughtTokens ?? rawUsage.thought_tokens ?? rawUsage.completion_tokens_details?.reasoning_tokens,
+        )
+      : canCarryMissing
+        ? prev.thoughtTokens
+        : 0,
+    totalTokens: hasTotal
+      ? toNonNegInt(rawUsage.totalTokens ?? rawUsage.total_tokens)
+      : canCarryMissing
+        ? prev.totalTokens
+        : 0,
+  }
+
+  const isMonotonic =
+    prev !== null &&
+    prev !== undefined &&
+    cum.inputTokens >= prev.inputTokens &&
+    cum.outputTokens >= prev.outputTokens &&
+    cum.cachedReadTokens >= prev.cachedReadTokens
+
+  if (turnState) {
+    turnState.lastTurnUsage = cum
+  }
+
+  if (isMonotonic) {
+    const dInput = cum.inputTokens - prev.inputTokens
+    const dOutput = cum.outputTokens - prev.outputTokens
+    const dCached = cum.cachedReadTokens - prev.cachedReadTokens
+    const dThought = Math.max(0, cum.thoughtTokens - prev.thoughtTokens)
+    const dTotal =
+      hasTotal && prev.totalTokens > 0 && cum.totalTokens >= prev.totalTokens ? cum.totalTokens - prev.totalTokens : 0
+    if (dInput === 0 && dOutput === 0 && dCached === 0 && dThought === 0) {
+      return undefined
+    }
+    const delta = {
+      ...(rawUsage.prompt_tokens !== undefined ? { prompt_tokens: dInput } : { inputTokens: dInput }),
+      outputTokens: dOutput,
+      cachedReadTokens: dCached,
+      thoughtTokens: dThought,
+      ...(dTotal > 0 ? { totalTokens: dTotal } : {}),
+    }
+    if (dInput === 0 && dCached === 0) {
+      return buildUsageObject(delta, { usedHint: 0, allowUsedPromptFallback: false })
+    }
+    return buildUsageObject(delta, { usedHint })
+  }
+
+  return buildUsageObject(rawUsage, { usedHint })
+}
+
+export function extractUsageFromUpdate(update, turnState = null) {
+  if (!update || typeof update !== "object") return undefined
+  const usedHint = toNonNegInt(update.used)
+  const turnUsage = update._meta?.antigravity?.turnUsage
+  if (turnUsage && typeof turnUsage === "object") {
+    return extractTurnUsageDelta(turnUsage, turnState, usedHint)
+  }
+  const nested = update.usage ?? update._meta?.usage
+  if (nested && typeof nested === "object") {
+    return buildUsageObject(nested, { usedHint })
+  }
+  return buildUsageObject(update, { usedHint })
+}
+
+export function estimatePromptTokens(messages, tools) {
+  let bytes = 0
+  if (Array.isArray(messages)) {
+    for (const msg of messages) {
+      if (!msg || typeof msg !== "object") continue
+      bytes += 16
+      const content = msg.content
+      if (typeof content === "string") {
+        bytes += utf8Bytes(content)
+      } else if (Array.isArray(content)) {
+        for (const part of content) {
+          if (!part || typeof part !== "object") continue
+          if (part.type === "image_url" || part.type === "input_audio" || part.type === "image" || part.type === "audio") {
+            bytes += 1032
+          } else {
+            bytes += utf8Bytes(part.text ?? part.content ?? "")
+          }
+        }
+      }
+      if (Array.isArray(msg.tool_calls)) {
+        for (const tc of msg.tool_calls) {
+          bytes += 16 + utf8Bytes(tc?.function?.name) + utf8Bytes(tc?.function?.arguments)
+        }
+      }
+      if (msg.tool_call_id) {
+        bytes += utf8Bytes(msg.tool_call_id)
+      }
+    }
+  }
+  if (Array.isArray(tools) && tools.length > 0) {
+    try {
+      bytes += utf8Bytes(JSON.stringify(tools))
+    } catch {}
+  }
+  return Math.max(1, Math.ceil(bytes / 4))
+}
+
+function estimateCompletionTokens(text, reasoning, calls = []) {
+  let bytes = utf8Bytes(text) + utf8Bytes(reasoning)
+  if (Array.isArray(calls)) {
+    for (const c of calls) {
+      bytes += 16 + utf8Bytes(c?.name) + utf8Bytes(c?.argumentsJson)
+    }
+  }
+  return bytes > 0 ? Math.max(1, Math.ceil(bytes / 4)) : 0
 }
 
 function sseChunk(id, model, created, delta, finishReason = null, usage = undefined) {
@@ -362,6 +567,7 @@ function jsonErrorResponse(err) {
 
 export function createOpenAiBridge(options = {}) {
   const parkedTurns = new Map()
+  const activeCleanups = new Set()
   const carriedSessions = new Map() // accountDir -> Map<key, sessionEntry>
 
   function cleanupExpired() {
@@ -490,7 +696,7 @@ export function createOpenAiBridge(options = {}) {
   const keepaliveIntervalMs = options.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_INTERVAL_MS
   const streamStartKeepaliveMs = options.streamStartKeepaliveMs ?? DEFAULT_STREAM_START_KEEPALIVE_MS
 
-  function createTurnResponder({ stream, model, includeUsage, signal }) {
+  function createTurnResponder({ stream, model, signal, estimatedPromptTokens = 0, onCancel }) {
     const id = `chatcmpl-${randomUUID().replace(/-/g, "").slice(0, 24)}`
     const created = Math.floor(Date.now() / 1000)
     let started = false
@@ -500,6 +706,7 @@ export function createOpenAiBridge(options = {}) {
     let accText = ""
     let accReasoning = ""
     let latestUsage
+    let latestUsageIsDetailed = false
     let controller = null
     let keepaliveTimer = null
     let startKeepaliveTimer = null
@@ -546,9 +753,14 @@ export function createOpenAiBridge(options = {}) {
           c.enqueue(encoder.encode(sseChunk(id, model, created, { role: "assistant" })))
         },
         cancel() {
+          if (finished) return
           finished = true
           stopKeepalive()
+          signal?.removeEventListener?.("abort", onAbort)
           resolveTurnDone("cancelled")
+          try {
+            onCancel?.()
+          } catch {}
         },
       })
       if (keepaliveIntervalMs > 0 && !keepaliveTimer) {
@@ -594,11 +806,14 @@ export function createOpenAiBridge(options = {}) {
     }
 
     const onAbort = () => {
-      if (!finished) {
-        fail(new BridgeError("Request aborted by client", { status: 499, kind: "cancelled" }))
-      }
+      if (finished) return
+      fail(new BridgeError("Request aborted by client", { status: 499, kind: "cancelled" }))
+      try {
+        onCancel?.()
+      } catch {}
     }
-    signal?.addEventListener?.("abort", onAbort, { once: true })
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener?.("abort", onAbort, { once: true })
 
     function pushThought(text) {
       if (finished || !text) return
@@ -627,9 +842,84 @@ export function createOpenAiBridge(options = {}) {
       }
     }
 
-    function setUsage(u) {
+    function setUsage(u, { usedHint = 0, isBareUsed = false } = {}) {
       const normalized = buildUsageObject(u)
-      if (normalized) latestUsage = normalized
+      if (!normalized) return
+      if (!latestUsage) {
+        latestUsage = normalized
+        latestUsageIsDetailed = !isBareUsed
+        return
+      }
+      if (isBareUsed) {
+        if (latestUsageIsDetailed) return
+        latestUsage = normalized
+        return
+      }
+      if (!latestUsageIsDetailed) {
+        latestUsage = normalized
+        latestUsageIsDetailed = true
+        return
+      }
+
+      const prevCached = latestUsage.prompt_tokens_details?.cached_tokens ?? 0
+      const incCached = normalized.prompt_tokens_details?.cached_tokens ?? 0
+      const mergedComp = latestUsage.completion_tokens + normalized.completion_tokens
+      const mergedReason =
+        (latestUsage.completion_tokens_details?.reasoning_tokens ?? 0) +
+        (normalized.completion_tokens_details?.reasoning_tokens ?? 0)
+
+      let mergedPrompt
+      let mergedCached
+      if (normalized.prompt_tokens === 0) {
+        mergedPrompt = latestUsage.prompt_tokens
+        mergedCached = prevCached
+      } else {
+        const isNewSubStep =
+          usedHint > 0
+            ? Math.abs(normalized.prompt_tokens + normalized.completion_tokens - usedHint) <=
+              Math.abs(latestUsage.prompt_tokens + normalized.prompt_tokens + mergedComp - usedHint)
+            : normalized.prompt_tokens >= latestUsage.prompt_tokens
+        if (isNewSubStep) {
+          mergedPrompt = normalized.prompt_tokens
+          mergedCached = incCached
+        } else {
+          mergedPrompt = latestUsage.prompt_tokens + normalized.prompt_tokens
+          mergedCached = prevCached + incCached
+        }
+      }
+
+      latestUsage = {
+        prompt_tokens: mergedPrompt,
+        completion_tokens: mergedComp,
+        total_tokens: mergedPrompt + mergedComp,
+        ...(mergedCached > 0 ? { prompt_tokens_details: { cached_tokens: mergedCached } } : {}),
+        ...(mergedReason > 0 ? { completion_tokens_details: { reasoning_tokens: mergedReason } } : {}),
+      }
+    }
+
+    function resolveFinalUsage(calls = []) {
+      const promptTokens =
+        latestUsage && latestUsage.prompt_tokens > 0 ? latestUsage.prompt_tokens : Math.max(1, toNonNegInt(estimatedPromptTokens))
+      const completionTokens =
+        latestUsage && latestUsage.completion_tokens > 0
+          ? latestUsage.completion_tokens
+          : estimateCompletionTokens(accText, accReasoning, calls)
+      const totalTokens =
+        latestUsage &&
+        latestUsage.prompt_tokens === promptTokens &&
+        latestUsage.completion_tokens === completionTokens &&
+        latestUsage.total_tokens >= promptTokens + completionTokens
+          ? latestUsage.total_tokens
+          : promptTokens + completionTokens
+      return {
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        total_tokens: totalTokens,
+        ...(latestUsage?.prompt_tokens_details ? { prompt_tokens_details: latestUsage.prompt_tokens_details } : {}),
+        ...(latestUsage?.completion_tokens_details
+          ? { completion_tokens_details: latestUsage.completion_tokens_details }
+          : {}),
+      }
     }
 
     function finishToolCalls(calls) {
@@ -644,6 +934,7 @@ export function createOpenAiBridge(options = {}) {
         type: "function",
         function: { name: c.name, arguments: c.argumentsJson },
       }))
+      const finalUsage = resolveFinalUsage(calls)
 
       if (stream) {
         startStreamIfNeeded()
@@ -661,7 +952,7 @@ export function createOpenAiBridge(options = {}) {
             }),
           )
         }
-        sendRaw(sseChunk(id, model, created, {}, "tool_calls", includeUsage ? latestUsage : undefined))
+        sendRaw(sseChunk(id, model, created, {}, "tool_calls", finalUsage))
         sendRaw("data: [DONE]\n\n")
         finished = true
         try {
@@ -688,7 +979,7 @@ export function createOpenAiBridge(options = {}) {
                   finish_reason: "tool_calls",
                 },
               ],
-              ...(latestUsage ? { usage: latestUsage } : {}),
+              usage: finalUsage,
             }),
             { status: 200, headers: { "content-type": "application/json" } },
           ),
@@ -737,9 +1028,10 @@ export function createOpenAiBridge(options = {}) {
       signal?.removeEventListener?.("abort", onAbort)
 
       const finishReason = stopReason === "max_tokens" ? "length" : "stop"
+      const finalUsage = resolveFinalUsage()
       if (stream) {
         startStreamIfNeeded()
-        sendRaw(sseChunk(id, model, created, {}, finishReason, latestUsage))
+        sendRaw(sseChunk(id, model, created, {}, finishReason, finalUsage))
         sendRaw("data: [DONE]\n\n")
         finished = true
         endedCleanly = true
@@ -767,7 +1059,7 @@ export function createOpenAiBridge(options = {}) {
                   finish_reason: finishReason,
                 },
               ],
-              ...(latestUsage ? { usage: latestUsage } : {}),
+              usage: finalUsage,
             }),
             { status: 200, headers: { "content-type": "application/json" } },
           ),
@@ -843,7 +1135,7 @@ export function createOpenAiBridge(options = {}) {
     const { body, headers, signal } = parsed
     const requestedModel = typeof body.model === "string" ? body.model : ""
     const stream = Boolean(body.stream)
-    const includeUsage = Boolean(body.stream_options?.include_usage)
+    const estimatedPromptTokens = estimatePromptTokens(body.messages, body.tools)
     const msgs = nonSystemMessages(body.messages)
     if (msgs.length === 0) {
       return jsonErrorResponse(
@@ -875,12 +1167,19 @@ export function createOpenAiBridge(options = {}) {
       const responder = createTurnResponder({
         stream,
         model: requestedModel || parked.requestedModel,
-        includeUsage,
         signal,
+        estimatedPromptTokens,
+        onCancel: () => {
+          parked.cleanup().catch(() => {})
+        },
       })
+      if (responder.isFinished()) {
+        return responder.responsePromise
+      }
       responder.armKeepalive()
       parked.activeResponder = responder
       parked.lastActiveAt = Date.now()
+      parked.armTurnTimeout?.()
       parked.prefixHashes = msgs.slice(0, assistantIdx + 1).map((m) => ({
         strict: normalizeForMatch(m, false),
         loose: normalizeForMatch(m, true),
@@ -982,34 +1281,78 @@ export function createOpenAiBridge(options = {}) {
     const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-agy-acp-log-"))
     const logFile = path.join(logDir, "session.log")
 
-    const responder = createTurnResponder({
+    let mcp = null
+    let acp = null
+    let turnState = null
+    let batchTimer = null
+    let activeTurnTimer = null
+    let cleanedUp = false
+    const sessionAbort = new AbortController()
+
+    const clearTurnTimeout = () => {
+      if (activeTurnTimer) {
+        clearTimeout(activeTurnTimer)
+        activeTurnTimer = null
+      }
+    }
+
+    const fullCleanup = async () => {
+      if (cleanedUp) return
+      cleanedUp = true
+      activeCleanups.delete(fullCleanup)
+      clearTurnTimeout()
+      if (batchTimer) {
+        clearTimeout(batchTimer)
+        batchTimer = null
+      }
+      if (turnState?.parkTimer) {
+        clearTimeout(turnState.parkTimer)
+        turnState.parkTimer = null
+      }
+      if (turnState?.parkId) {
+        parkedTurns.delete(turnState.parkId)
+        turnState.parkId = null
+      }
+      try { sessionAbort.abort() } catch {}
+      try { acp?.close() } catch {}
+      try { await mcp?.close() } catch {}
+      try { fs.rmSync(logDir, { recursive: true, force: true }) } catch {}
+    }
+    activeCleanups.add(fullCleanup)
+
+    let responder
+    const armTurnTimeout = () => {
+      clearTurnTimeout()
+      if (turnTimeoutMs > 0 && !cleanedUp) {
+        activeTurnTimer = setTimeout(() => {
+          activeTurnTimer = null
+          const timeoutErr = new BridgeError("agy ACP timeout on session/prompt", {
+            status: 504,
+            kind: "timeout",
+          })
+          if (turnState?.activeResponder) turnState.activeResponder.fail(timeoutErr)
+          else responder.fail(timeoutErr)
+          fullCleanup().catch(() => {})
+        }, turnTimeoutMs)
+        activeTurnTimer.unref?.()
+      }
+    }
+
+    responder = createTurnResponder({
       stream,
       model: requestedModel || acpModelId || "agy-acp",
-      includeUsage,
       signal,
+      estimatedPromptTokens,
+      onCancel: () => {
+        fullCleanup().catch(() => {})
+      },
     })
+    if (cleanedUp) {
+      return responder.responsePromise
+    }
 
     // Fire up the ACP session asynchronously and stream into `responder`.
     ;(async () => {
-      let mcp = null
-      let acp = null
-      let parked = false
-      let turnState = null
-
-      const fullCleanup = async () => {
-        if (turnState?.parkTimer) {
-          clearTimeout(turnState.parkTimer)
-          turnState.parkTimer = null
-        }
-        if (turnState?.parkId) {
-          parkedTurns.delete(turnState.parkId)
-          turnState.parkId = null
-        }
-        try { acp?.close() } catch {}
-        try { await mcp?.close() } catch {}
-        try { fs.rmSync(logDir, { recursive: true, force: true }) } catch {}
-      }
-
       try {
         const hasTools = normalizedTools.tools.length > 0
         const { hookEnv } = await ensureWorkspaceHooks(cwd, {
@@ -1018,16 +1361,16 @@ export function createOpenAiBridge(options = {}) {
         const isolated = await ensureIsolatedGeminiDir(accountDir)
 
         let batchCalls = []
-        let batchTimer = null
 
         const flushToolBatch = () => {
           batchTimer = null
           if (!turnState || batchCalls.length === 0) return
-          if (turnState.activeResponder.isFinished()) {
+          if (turnState.activeResponder.isFinished() || cleanedUp) {
             batchCalls.length = 0
             fullCleanup().catch(() => {})
             return
           }
+          clearTurnTimeout()
           const calls = batchCalls.splice(0, batchCalls.length)
           for (const c of calls) {
             turnState.pendingCalls.set(c.callId, c)
@@ -1040,7 +1383,6 @@ export function createOpenAiBridge(options = {}) {
             oldest?.cleanup?.().catch(() => {})
           }
           const parkId = randomUUID()
-          parked = true
           turnState.parkId = parkId
           turnState.parkTimer = setTimeout(() => {
             if (parkedTurns.delete(parkId)) {
@@ -1061,7 +1403,7 @@ export function createOpenAiBridge(options = {}) {
             parkTimeoutMs,
             onToolCall: (call) => {
               if (!turnState) return
-              if (turnState.activeResponder.isFinished()) {
+              if (turnState.activeResponder.isFinished() || cleanedUp) {
                 fullCleanup().catch(() => {})
                 return
               }
@@ -1083,6 +1425,10 @@ export function createOpenAiBridge(options = {}) {
               }
             },
           })
+          if (cleanedUp) {
+            try { await mcp?.close() } catch {}
+            return
+          }
         }
 
         const childEnv = {
@@ -1112,7 +1458,15 @@ export function createOpenAiBridge(options = {}) {
               const txt = update.content?.text ?? update.text ?? ""
               turnState.activeResponder.pushText(txt)
             } else if (kind === "usage_update") {
-              turnState.activeResponder.setUsage(update.usage ?? update._meta?.usage ?? update)
+              const u = extractUsageFromUpdate(update, turnState)
+              if (u) {
+                const isBareUsed =
+                  !update._meta?.antigravity?.turnUsage &&
+                  !update.usage &&
+                  !update._meta?.usage &&
+                  !hasTokenUsageFields(update)
+                turnState.activeResponder.setUsage(u, { usedHint: toNonNegInt(update.used), isBareUsed })
+              }
             }
           },
           onExit: () => {
@@ -1138,6 +1492,11 @@ export function createOpenAiBridge(options = {}) {
             }
           },
         })
+
+        if (cleanedUp) {
+          try { acp?.close() } catch {}
+          return
+        }
 
         const mcpServers = mcp ? [mcp.mcpServerEntry] : []
         const isLazyMcp = Boolean(mcp && acp.agentVersion && versionAtLeast(acp.agentVersion, LAZY_MCP_MIN_VERSION))
@@ -1256,15 +1615,20 @@ export function createOpenAiBridge(options = {}) {
           latestMsgs: msgs,
           lastMsgsCount: msgs.length,
           lastActiveAt: Date.now(),
+          lastTurnUsage: null,
+          armTurnTimeout,
+          clearTurnTimeout,
           cleanup: fullCleanup,
         }
 
         turnState.activeResponder.armKeepalive()
+        armTurnTimeout()
         const promptResult = await acp.call(
           "session/prompt",
           { sessionId, prompt: promptBlocks },
-          { timeoutMs: turnTimeoutMs, signal },
+          { timeoutMs: 0, signal: sessionAbort.signal },
         )
+        clearTurnTimeout()
 
         if (batchTimer) {
           clearTimeout(batchTimer)
@@ -1274,7 +1638,8 @@ export function createOpenAiBridge(options = {}) {
         if (batchCalls.length > 0) flushToolBatch()
 
         if (promptResult?.usage) {
-          turnState.activeResponder.setUsage(promptResult.usage)
+          const u = extractTurnUsageDelta(promptResult.usage, turnState)
+          if (u) turnState.activeResponder.setUsage(u, { usedHint: 0, isBareUsed: false })
         }
 
         const logDelta = acp.readLogDelta()
@@ -1332,7 +1697,7 @@ export function createOpenAiBridge(options = {}) {
         } else {
           responder.fail(bridgeErr)
         }
-        if (!parked) await fullCleanup()
+        await fullCleanup()
       }
     })()
 
@@ -1340,6 +1705,9 @@ export function createOpenAiBridge(options = {}) {
   }
 
   async function closeAll() {
+    for (const cleanup of [...activeCleanups]) {
+      await cleanup().catch(() => {})
+    }
     for (const [id, p] of parkedTurns.entries()) {
       parkedTurns.delete(id)
       await p.cleanup().catch(() => {})
