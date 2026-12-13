@@ -740,7 +740,7 @@ export function createOpenAiBridge(options = {}) {
       } catch {}
     }
 
-    const startStreamIfNeeded = () => {
+    const startStreamIfNeeded = (withKeepalive = true) => {
       if (!stream || started) return
       started = true
       if (startKeepaliveTimer) {
@@ -763,7 +763,7 @@ export function createOpenAiBridge(options = {}) {
           } catch {}
         },
       })
-      if (keepaliveIntervalMs > 0 && !keepaliveTimer) {
+      if (withKeepalive && keepaliveIntervalMs > 0 && !keepaliveTimer) {
         keepaliveTimer = setInterval(() => {
           sendRaw(": keepalive\n\n")
         }, keepaliveIntervalMs)
@@ -937,7 +937,7 @@ export function createOpenAiBridge(options = {}) {
       const finalUsage = resolveFinalUsage(calls)
 
       if (stream) {
-        startStreamIfNeeded()
+        startStreamIfNeeded(false)
         for (const tc of formatted) {
           sendRaw(
             sseChunk(id, model, created, {
@@ -1030,7 +1030,7 @@ export function createOpenAiBridge(options = {}) {
       const finishReason = stopReason === "max_tokens" ? "length" : "stop"
       const finalUsage = resolveFinalUsage()
       if (stream) {
-        startStreamIfNeeded()
+        startStreamIfNeeded(false)
         sendRaw(sseChunk(id, model, created, {}, finishReason, finalUsage))
         sendRaw("data: [DONE]\n\n")
         finished = true
@@ -1520,6 +1520,7 @@ export function createOpenAiBridge(options = {}) {
               sessionId = carried.sessionId
             }
           } catch {
+            if (cleanedUp) return
             carriedSessions.get(accountDir)?.delete(carried.sessionId)
             sessionResult = null
             sessionId = null
@@ -1560,6 +1561,7 @@ export function createOpenAiBridge(options = {}) {
                     sessionId = seededId
                   }
                 } catch {
+                  if (cleanedUp) return
                   sessionResult = null
                   sessionId = null
                 }

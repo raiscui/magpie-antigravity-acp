@@ -1109,6 +1109,44 @@ test("SSE keepalive opens stream during slow compaction & parked timeout evicts 
 
     await new Promise((r) => setTimeout(r, 220))
     assert.equal(bridge._parkedCount(), 0)
+
+    // 3. Fast silent streaming tool_calls turn never leaks keepaliveIntervalMs timer
+    const origSetInterval = globalThis.setInterval
+    const origClearInterval = globalThis.clearInterval
+    const liveIntervals = new Map()
+    globalThis.setInterval = (fn, ms, ...rest) => {
+      const t = origSetInterval(fn, ms, ...rest)
+      liveIntervals.set(t, ms)
+      return t
+    }
+    globalThis.clearInterval = (t) => {
+      liveIntervals.delete(t)
+      return origClearInterval(t)
+    }
+    const leakCheckBridge = createOpenAiBridge({
+      agyPath: fakeAgy,
+      env: { ...process.env, AGY_ACP_STATE_DIR: tmp },
+      keepaliveIntervalMs: 12345,
+    })
+    try {
+      const fastSilentRes = await leakCheckBridge.handle(accountDir, "http://agy-acp.local/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({
+          model: "gemini-4-neon",
+          stream: true,
+          messages: [{ role: "user", content: "TRIGGER_TOOL_CALL fast silent" }],
+          tools: toolsDef,
+        }),
+      })
+      assert.equal(fastSilentRes.status, 200)
+      await fastSilentRes.text()
+      assert.equal([...liveIntervals.values()].includes(12345), false, "keepaliveTimer must not leak on fast silent finish")
+    } finally {
+      for (const t of liveIntervals.keys()) origClearInterval(t)
+      globalThis.setInterval = origSetInterval
+      globalThis.clearInterval = origClearInterval
+      await leakCheckBridge.closeAll()
+    }
   } finally {
     await bridge.closeAll()
     if (origState === undefined) delete process.env.AGY_ACP_STATE_DIR
