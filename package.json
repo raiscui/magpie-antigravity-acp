@@ -1,0 +1,45 @@
+{
+  "name": "magpie-antigravity-acp",
+  "version": "0.1.0",
+  "description": "Magpie/OpenCode model provider that connects your local Antigravity CLI (agy) through the Agent Client Protocol (agy acp) with isolated multi-account Google OAuth, HTTP MCP tool bridging, and quota reporting",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "antigravity",
+    "agy",
+    "acp"
+  ],
+  "author": "raiscui",
+  "license": "MIT",
+  "homepage": "https://github.com/raiscui/magpie-antigravity-acp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/raiscui/magpie-antigravity-acp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/raiscui/magpie-antigravity-acp/issues"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "magpie": ">=0.1.5538"
+  },
+  "magpie": {
+    "maxConcurrency": 4
+  }
+}
